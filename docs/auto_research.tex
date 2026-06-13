@@ -1,0 +1,652 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{xurl}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage[T1]{fontenc}
+
+\title{Auto Research and Heuristic Learning Plan for Orbit Wars}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Executive Answer}
+
+Yes: a heuristic learning / auto research loop is feasible for this Orbit Wars
+project, and it is likely a better first path than full reinforcement learning.
+The important caveat is that ``optimal policy'' should be treated as an
+engineering target, not a formal guarantee. Orbit Wars is a stochastic-map,
+adversarial, long-horizon, continuous-action game. Proving a globally optimal
+policy is not realistic. What is realistic is to build a heuristic system that
+autonomously searches for stronger policies, keeps changes that improve robust
+local tournament performance, and uses replay data to keep the system from
+forgetting previously discovered tactics.
+
+This project is a good fit because:
+
+\begin{itemize}[leftmargin=*]
+  \item The observation is explicit and compact: planets, fleets, owners,
+  production, comet paths, and angular velocity are all directly available.
+  \item The local simulator is available through \texttt{kaggle\_environments}
+  with deterministic seeds.
+  \item The action space is programmatic: a policy returns
+  \texttt{[from\_planet\_id, angle, num\_ships]} moves.
+  \item The current repo already has a baseline agent and replay parsing tools.
+  \item Replay files contain per-step observations, actions, rewards, statuses,
+  seeds, comet state, and timing data, so they can become feedback, tests, and
+  failure memory.
+\end{itemize}
+
+The best target is not ``one magic learned model.'' The best target is a
+maintainable heuristic system: a policy, geometry library, evaluation harness,
+replay analyzer, experiment log, hard-case suite, and an agentic loop that edits
+the policy and keeps only changes that survive evaluation.
+
+\section{Source Ideas Being Adapted}
+
+Jiayi Weng's ``Learning Beyond Gradients'' defines heuristic learning as a loop
+where the thing being updated is software structure rather than neural network
+weights. The feedback can come from rewards, tests, logs, videos, replays, or
+human notes, and the coding agent updates policy code, state representations,
+tests, memory, and tools directly. In that framing, the output is a heuristic
+system, not just a single \texttt{policy.py} file.
+
+Karpathy's \texttt{autoresearch} repository provides the operational template:
+use a fixed evaluation budget, edit one bounded part of the code, run the
+experiment, record the result, keep improvements, discard regressions, and
+repeat autonomously. For Orbit Wars, replace ``train for five minutes and
+minimize validation bits-per-byte'' with ``run a fixed local tournament and
+maximize robust win rate / score differential.''
+
+\section{Feasibility Assessment}
+
+\begin{longtable}{p{0.22\linewidth}p{0.36\linewidth}p{0.32\linewidth}}
+\toprule
+Factor & Why it helps & Main risk \\
+\midrule
+Explicit game state & No image perception is needed. Planets, fleets, comets,
+and owners are readable from the observation. & Correct prediction still needs
+careful geometry for orbiting planets, comets, sun collisions, and moving-planet
+sweeps. \\
+\addlinespace
+Fast local simulator & Policies can be tested over many seeds and opponent
+pools. & Local seed overfitting is easy unless train / validation / blind seed
+sets are separated. \\
+\addlinespace
+Small action format & A policy can be built from target selection, ship sizing,
+and angle prediction. & The number of possible multi-launch combinations is
+large, so runtime search must stay bounded. \\
+\addlinespace
+Replay files & Existing games provide actions, states, outcomes, and failure
+modes without generating everything from scratch. & Replays are observational:
+they show what happened, not always what was intended. Inferring targets from
+angles requires geometry. \\
+\addlinespace
+Existing baseline & \texttt{baseline\_agent/main.py} already has production
+weighted greedy targeting, reserves, travel-time scoring, and sun checks. & It
+is myopic: it lacks predictive aiming, fleet defense, coordination, comet
+strategy, and late-game scoring. \\
+\bottomrule
+\end{longtable}
+
+Conclusion: heuristic learning is feasible and should start with a deterministic
+programmatic policy. Full neural RL should be deferred until the simulator,
+features, and evaluation harness are mature.
+
+\section{Target Repository Shape}
+
+Create a small research layer around the submitted agent:
+
+\begin{verbatim}
+agent/
+  main.py                 # Kaggle entry point; imports policy.agent
+  policy.py               # Runtime policy only; no training-time file I/O
+  state.py                # Observation parsing and derived features
+  geometry.py             # Distance, sun tests, speed, intercept prediction
+  tactics.py              # Expansion, defense, attack, comet, late-game logic
+
+research/
+  run_match.py            # Run one seeded game and save summary/replay
+  run_tournament.py       # Run fixed seed/opponent batches
+  analyze_replays.py      # Convert replay JSON into policy-relevant features
+  make_cases.py           # Build hard-case tests from replays and losses
+  score.py                # Shared metrics and keep/discard decision logic
+  seeds/
+    train.txt
+    validation.txt
+    blind.txt
+  results.tsv             # Untracked experiment ledger
+  memory.md               # Human-readable lessons and failed directions
+  hard_cases.jsonl        # Replay/state snippets that must not regress
+\end{verbatim}
+
+The final submission can still be a compact \texttt{main.py} or tarball. The
+research folder exists to discover and protect the policy; it should not be
+needed at Kaggle runtime.
+
+\section{Step-by-Step Implementation Guide}
+
+\subsection{Step 1: Define the Objective and Keep/Discard Rule}
+
+Use a metric that reflects the competition but gives more signal than a single
+win/loss:
+
+\begin{itemize}[leftmargin=*]
+  \item Primary metric: mean match points across a fixed validation tournament,
+  where win = 1, loss = -1, tie = 0.
+  \item Secondary metric: final score differential, i.e. our total ships minus
+  opponent total ships.
+  \item Stability metrics: invalid actions, timeouts, average turns survived,
+  and number of hard-case regressions.
+\end{itemize}
+
+An experiment is \texttt{keep} only if it improves the primary metric or gives a
+meaningful secondary improvement without increasing hard-case regressions. It is
+\texttt{discard} if it only improves the train seeds but loses on validation or
+breaks known replay-derived cases.
+
+\subsection{Step 2: Set Up a Deterministic Simulator Harness}
+
+Implement \texttt{research/run\_match.py} around the local environment:
+
+\begin{verbatim}
+from kaggle_environments import make
+
+def run_match(agent_a, agent_b, seed):
+    env = make("orbit_wars", configuration={"seed": seed}, debug=True)
+    env.run([agent_a, agent_b])
+    final = env.steps[-1]
+    return {
+        "seed": seed,
+        "rewards": [s.reward for s in final],
+        "statuses": [s.status for s in final],
+        "steps": len(env.steps),
+        "replay": env.toJSON(),
+    }
+\end{verbatim}
+
+Then implement \texttt{research/run\_tournament.py} to run:
+
+\begin{itemize}[leftmargin=*]
+  \item our current candidate against \texttt{random};
+  \item our candidate against \texttt{context/example.py};
+  \item our candidate against \texttt{baseline\_agent/main.py};
+  \item our candidate against previous kept versions;
+  \item both seat orders for two-player games, because starting position can
+  interact with map geometry.
+\end{itemize}
+
+Start with a small train set, for example 50 seeds, so the loop is fast. Use a
+larger validation set, for example 200 seeds, before keeping major changes. Keep
+a blind seed set that is used only occasionally.
+
+\subsection{Step 3: Create the Submitted Policy Boundary}
+
+Create \texttt{agent/policy.py} with a pure function:
+
+\begin{verbatim}
+def agent(obs):
+    state = parse_state(obs)
+    moves = choose_moves(state)
+    return legalize_moves(state, moves)
+\end{verbatim}
+
+Keep the policy deterministic and runtime-safe:
+
+\begin{itemize}[leftmargin=*]
+  \item no training-time file reads;
+  \item no network access;
+  \item no heavy search that risks the one-second action timeout;
+  \item all constants and learned weights embedded in code or a tiny bundled
+  data file if using a tarball submission.
+\end{itemize}
+
+\subsection{Step 4: Build the First Heuristic Policy}
+
+Port the current \texttt{baseline\_agent/main.py} into the new policy structure.
+Then add capabilities in this order:
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Geometry layer}: fleet speed, distance, sun intersection,
+  board-bound checks, planet collision estimates.
+  \item \textbf{Predictive aiming}: for orbiting planets, use
+  \texttt{initial\_planets} and \texttt{angular\_velocity} to predict target
+  position at impact time; for comets, use \texttt{comets[*].paths} and
+  \texttt{path\_index}. Iterate ETA and target position two or three times.
+  \item \textbf{Expansion scorer}: production value, capture cost, travel time,
+  target type, source reserve, and sun risk.
+  \item \textbf{Defense model}: infer incoming fleet targets, reserve ships on
+  threatened planets, and send reinforcements when they can arrive before the
+  enemy.
+  \item \textbf{Comet strategy}: capture reachable comets only when expected
+  remaining lifetime and production exceed capture cost and travel risk.
+  \item \textbf{Late-game logic}: after roughly turn 430, stop launching attacks
+  that cannot land before turn 500 unless they are defensive or deny an enemy
+  score swing.
+  \item \textbf{Coordination}: allow multiple owned planets to combine attacks
+  on valuable enemy planets when no single source can afford the capture.
+\end{enumerate}
+
+\subsection{Step 5: Incorporate Replay Data}
+
+Replay data should be incorporated at four levels.
+
+\subsubsection*{1. Raw replay facts}
+
+The raw replay JSON stores:
+
+\begin{itemize}[leftmargin=*]
+  \item \texttt{configuration}: timeout, seed, ship speed, comet speed, step
+  limit;
+  \item \texttt{info}: agent names, team names, episode id, seed;
+  \item \texttt{steps}: for each step and agent, the action, observation,
+  reward, and status;
+  \item observations with planets, fleets, initial planets, comets,
+  comet planet ids, angular velocity, next fleet id, and remaining overage time.
+\end{itemize}
+
+For example, \texttt{replays/games/episode-76408998.json} has seed
+\texttt{352943359}, two agents, 97 recorded steps, final rewards
+\texttt{[1, -1]}, and comets appearing by step 50.
+
+\subsubsection*{2. Flat training and analysis tables}
+
+The existing parser already converts replay JSON into:
+
+\begin{verbatim}
+python3 replays/tools/parse_replays.py
+\end{verbatim}
+
+Current outputs:
+
+\begin{itemize}[leftmargin=*]
+  \item \texttt{replays/replay\_tables/player\_turns.csv}: one row per agent per
+  step, with ownership, production, fleet, comet, action-count, and outcome
+  summaries.
+  \item \texttt{replays/replay\_tables/actions.csv}: one row per launch, with
+  source planet, source ships, angle, launched ships, source production, and
+  comet flag.
+\end{itemize}
+
+Extend \texttt{analyze\_replays.py} to add policy-specific columns:
+
+\begin{itemize}[leftmargin=*]
+  \item inferred target planet from the launch ray;
+  \item target owner, production, ships, and distance at launch time;
+  \item ship fraction sent from the source;
+  \item estimated ETA using the fleet speed formula;
+  \item whether the direct path crosses the sun;
+  \item whether the target changed owner within N turns after launch;
+  \item whether the launching agent eventually won.
+\end{itemize}
+
+This turns replay actions into examples such as: ``winning agent launched 42
+percent of source ships from a production-5 planet toward a neutral production-4
+target at ETA 6.3 with no sun risk.''
+
+\subsubsection*{3. Replay-derived heuristics}
+
+Use replays to answer tactical questions:
+
+\begin{itemize}[leftmargin=*]
+  \item Which production levels are worth capturing at each distance?
+  \item How much reserve do strong agents leave on home planets?
+  \item When do winning agents stop expanding and start attacking?
+  \item Which comet captures pay off, and how early are they launched?
+  \item What ship fraction is typical for neutral capture versus enemy attack?
+  \item Which losing patterns appear before elimination, such as emptying the
+  home planet, ignoring incoming fleets, or launching into the sun?
+\end{itemize}
+
+The output should be constants, scoring terms, and tests, not a brittle attempt
+to copy every observed move.
+
+\subsubsection*{4. Replay-derived regression cases}
+
+Every useful replay should produce hard cases:
+
+\begin{itemize}[leftmargin=*]
+  \item a state where the policy should avoid a sun-crossing attack;
+  \item a state where an incoming enemy fleet requires reserve or reinforcement;
+  \item a comet window where capture is profitable;
+  \item a late-game state where launching is bad because the fleet cannot land;
+  \item a losing state from our own agent that should be handled better after a
+  fix.
+\end{itemize}
+
+Store these in \texttt{research/hard\_cases.jsonl}. A case does not need to
+require the exact historical action. It can assert a behavioral envelope, for
+example:
+
+\begin{itemize}[leftmargin=*]
+  \item no illegal moves;
+  \item no launch through the sun;
+  \item keep at least X ships on a threatened planet;
+  \item choose a target with production at least Y;
+  \item do not launch if ETA exceeds remaining turns.
+\end{itemize}
+
+\subsection{Step 6: Run the Auto Research Loop}
+
+Use a branch and a ledger:
+
+\begin{verbatim}
+git checkout -b autoresearch/orbit-wars-v1
+# Create research/results.tsv with these tab-separated columns:
+# commit  mean_reward  win_rate  score_diff  hard_regressions  status  description
+\end{verbatim}
+
+Each autonomous iteration should follow this loop:
+
+\begin{enumerate}[leftmargin=*]
+  \item Inspect \texttt{research/results.tsv}, recent logs, and the worst
+  replay/loss summaries.
+  \item Choose one concrete hypothesis, such as ``predictive aiming for
+  orbiting production-5 planets will improve expansion.''
+  \item Edit only the policy or research code needed for that hypothesis.
+  \item Run smoke tests on a few seeds to catch crashes and illegal actions.
+  \item Run the fixed train tournament.
+  \item Run hard-case regression tests.
+  \item If promising, run the validation tournament.
+  \item Append a row to \texttt{results.tsv}.
+  \item Keep the commit if it improves robust validation performance and does
+  not regress hard cases. Otherwise discard the change and record why.
+  \item Update \texttt{research/memory.md} with the lesson learned.
+\end{enumerate}
+
+Suggested result row:
+
+\begin{verbatim}
+commit   mean_reward  win_rate  score_diff  regressions  status  description
+a1b2c3d  0.18         0.57      34.2        0            keep    aiming v1
+\end{verbatim}
+
+\subsection{Step 7: Use Agentic Heuristic Learning Safely}
+
+The coding agent should be allowed to edit:
+
+\begin{itemize}[leftmargin=*]
+  \item \texttt{agent/policy.py}
+  \item \texttt{agent/state.py}
+  \item \texttt{agent/geometry.py}
+  \item \texttt{agent/tactics.py}
+  \item tests and research scripts under \texttt{research/}
+\end{itemize}
+
+The coding agent should not modify:
+
+\begin{itemize}[leftmargin=*]
+  \item the Kaggle environment implementation;
+  \item replay JSON ground truth files;
+  \item validation and blind seed lists during a run;
+  \item the scoring function after experiments have started, unless a human
+  intentionally changes the research objective.
+\end{itemize}
+
+This keeps the loop honest. Otherwise the agent can accidentally improve the
+measurement instead of the policy.
+
+\subsection{Step 8: Add Tests Before Adding Cleverness}
+
+At minimum, implement:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Unit tests}: fleet speed, sun intersection, orbit prediction,
+  comet path lookup, ship reserve calculations.
+  \item \textbf{Policy legality tests}: generated actions must use owned source
+  planets, positive integer ships, and no more ships than available.
+  \item \textbf{Replay-state tests}: feed saved observations from replays into
+  the policy and check behavioral envelopes.
+  \item \textbf{Tournament smoke tests}: run 5 to 10 seeds against simple
+  opponents after every edit.
+\end{itemize}
+
+This is what makes heuristic learning cumulative. Without tests and hard cases,
+the agent will rediscover the same fixes and break old behavior.
+
+\section{Concrete First Milestones}
+
+\begin{enumerate}[leftmargin=*]
+  \item Move the current baseline into \texttt{agent/policy.py} and keep
+  \texttt{agent/main.py} as the Kaggle wrapper.
+  \item Implement \texttt{research/run\_match.py} and
+  \texttt{research/run\_tournament.py}.
+  \item Generate train / validation / blind seed files.
+  \item Re-run \texttt{replays/tools/parse\_replays.py}; confirm replay tables
+  build reproducibly.
+  \item Add \texttt{research/analyze\_replays.py} to infer intended targets and
+  action outcomes.
+  \item Create the first 20 replay-derived hard cases.
+  \item Establish baseline tournament numbers for \texttt{context/example.py}
+  and \texttt{baseline\_agent/main.py}.
+  \item Start the auto research branch and run experiments in this order:
+  predictive aiming, better reserves, incoming fleet defense, comet capture,
+  late-game no-waste rule, coordinated attacks.
+\end{enumerate}
+
+\section{Recommended First Experiments}
+
+\subsection*{Experiment 1: Predictive Aiming}
+
+Hypothesis: direct \texttt{atan2(current target - source)} is wasting ships on
+orbiting planets and comets.
+
+Implementation:
+
+\begin{itemize}[leftmargin=*]
+  \item Add \texttt{predict\_planet\_position(planet, obs, turns\_ahead)}.
+  \item Add \texttt{intercept\_angle(source, target, ships, obs)}.
+  \item Use current-position aiming only for static planets.
+  \item Add tests from replay states with orbiting targets.
+\end{itemize}
+
+\subsection*{Experiment 2: Defensive Reserves}
+
+Hypothesis: the greedy agent loses planets by launching too many ships from
+threatened sources.
+
+Implementation:
+
+\begin{itemize}[leftmargin=*]
+  \item Infer likely target planet for each enemy fleet.
+  \item Estimate arrival turn and attacking ships.
+  \item Increase source reserve when an enemy fleet can hit soon.
+  \item Prefer reinforcement over expansion when a valuable planet is threatened.
+\end{itemize}
+
+\subsection*{Experiment 3: Replay-Informed Target Weights}
+
+Hypothesis: replay winners reveal better target priorities than hand-set
+weights.
+
+Implementation:
+
+\begin{itemize}[leftmargin=*]
+  \item Use \texttt{actions.csv} plus inferred targets to estimate common
+  successful launch patterns.
+  \item Tune production, distance, travel-time, enemy-owner, and ship-cost
+  weights with random search or coordinate search.
+  \item Keep the final runtime as simple constants in \texttt{policy.py}.
+\end{itemize}
+
+\subsection*{Experiment 4: Late-Game Ship Preservation}
+
+Hypothesis: attacks launched too late lower final score because ships remain in
+flight or die before impact.
+
+Implementation:
+
+\begin{itemize}[leftmargin=*]
+  \item Estimate ETA for every proposed attack.
+  \item Suppress non-defensive launches that cannot land before turn 500.
+  \item Prefer reinforcing owned planets and denying nearby enemy captures.
+\end{itemize}
+
+\section{Simulator Decision}
+
+\subsection*{Finding: Do Not Rebuild the Orbital Simulator}
+
+We do not need to code the full Orbit Wars simulator from scratch. The project
+should use the official Kaggle environment as the authoritative simulator for
+research, tournaments, replays, and keep/discard decisions.
+
+Evidence from the local project:
+
+\begin{itemize}[leftmargin=*]
+  \item \texttt{context/agents.md} already gives the intended local test path:
+  \texttt{from kaggle\_environments import make}, then
+  \texttt{make("orbit\_wars", configuration=\{"seed": 42\}, debug=True)}.
+  \item \texttt{context/README.md} describes the environment's exact turn
+  order, collision model, comet spawning, orbit updates, combat, scoring, and
+  observation fields.
+  \item The repo's \texttt{README.md} uses \texttt{.venv/bin/python} as the
+  expected runtime. In that virtual environment, \texttt{kaggle\_environments}
+  imports successfully and reports version \texttt{1.29.1}.
+  \item The installed package contains
+  \texttt{kaggle\_environments.envs.orbit\_wars.orbit\_wars} with an
+  \texttt{interpreter}, \texttt{Planet}, \texttt{Fleet}, \texttt{CENTER}, and
+  \texttt{ROTATION\_RADIUS\_LIMIT}.
+  \item The replay files also report \texttt{module\_version: 1.29.1}, so the
+  local package version matches the downloaded replay examples.
+\end{itemize}
+
+Therefore the research loop should treat the official environment as ground
+truth. A scratch simulator would be a separate implementation of the rules and
+would almost certainly introduce subtle mismatches.
+
+\subsection*{How We Will Simulate Games}
+
+The tournament harness should run games through \texttt{kaggle\_environments}:
+
+\begin{verbatim}
+from kaggle_environments import make
+
+env = make("orbit_wars", configuration={"seed": seed}, debug=False)
+env.run([candidate_agent, opponent_agent])
+final = env.steps[-1]
+\end{verbatim}
+
+For debugging or replay capture, use the same environment and save
+\texttt{env.toJSON()}. For deterministic experiments, set the seed explicitly
+and run both seat orders. The core scripts should be:
+
+\begin{itemize}[leftmargin=*]
+  \item \texttt{research/run\_match.py}: run one seeded game and optionally save
+  the replay JSON.
+  \item \texttt{research/run\_tournament.py}: run many fixed seeds against a
+  fixed opponent pool and aggregate win rate, reward, score differential,
+  illegal actions, timeouts, and hard-case regressions.
+  \item \texttt{replays/tools/parse\_replays.py}: convert official replay JSON
+  into analysis tables.
+\end{itemize}
+
+One local timing check using \texttt{.venv/bin/python} ran five full
+random-versus-random games, each reaching 500 steps, in about 4.63 seconds total
+or 0.93 seconds per game. That is already fast enough for early tournaments of
+hundreds of games, especially because heuristic agents are cheap compared with
+neural policies or large search.
+
+\subsection*{Accuracy Versus a Scratch Simulator}
+
+\begin{longtable}{p{0.23\linewidth}p{0.34\linewidth}p{0.34\linewidth}}
+\toprule
+Option & Accuracy & Computational efficiency \\
+\midrule
+Official Kaggle environment & Highest. It is the environment used for local
+testing and should match competition semantics when the package version is
+pinned. It includes all tricky behavior: continuous segment collisions, sun
+hits, swept collisions from moving planets/comets, comet expiration and spawn
+timing, turn order, combat grouping, and timeout accounting. & Good enough for
+the research loop. Local benchmark: roughly 0.93 seconds per 500-step
+random-vs-random game on this machine. It also avoids the engineering time and
+validation cost of maintaining another engine. \\
+\addlinespace
+Scratch exact simulator & Potentially high only after extensive validation
+against official replays and source behavior. Initial accuracy risk is high
+because tiny differences in collision order, float handling, comet paths, or
+combat ties can change outcomes. & Could be faster if aggressively optimized,
+but likely not worth it until official-environment runtime becomes the main
+bottleneck. Development cost is large. \\
+\addlinespace
+Simplified rollout model & Intentionally approximate. Useful for policy
+lookahead, action scoring, or tactical what-if checks, but not for final
+evaluation. & Fastest. It can ignore low-value details, branch over candidate
+moves, and run inside the one-second action budget, but its results must be
+validated by the official environment. \\
+\bottomrule
+\end{longtable}
+
+The practical conclusion is: use the official environment for all measured
+research results; use simplified predictive models only inside the agent where
+they help choose actions quickly.
+
+\subsection*{When a Custom Simulator Would Make Sense}
+
+A custom simulator becomes worth considering only if all of these are true:
+
+\begin{itemize}[leftmargin=*]
+  \item the official environment becomes the dominant bottleneck after the
+  policy and tournament harness are already working;
+  \item we need millions of short rollouts rather than hundreds or thousands of
+  full games;
+  \item we can validate the custom engine against official replays and seeded
+  official runs;
+  \item the custom simulator is used for training or proposal generation, not as
+  the final source of truth.
+\end{itemize}
+
+If we ever build one, the best design is not a big object-oriented clone. Use a
+small, deterministic, data-oriented engine:
+
+\begin{itemize}[leftmargin=*]
+  \item store planets and fleets in compact arrays or dataclasses;
+  \item implement the official turn order exactly;
+  \item use continuous segment-circle collision tests for sun, planets, and
+  swept moving planets;
+  \item keep deterministic ID assignment and stable combat grouping;
+  \item validate every rule against replay snippets and official seeded games;
+  \item make an ``exact mode'' for correctness and an ``approx mode'' for fast
+  rollouts if needed.
+\end{itemize}
+
+Even then, the keep/discard gate should still run through
+\texttt{kaggle\_environments}. The custom model would be an acceleration tool,
+not the judge.
+
+\section{What Success Should Look Like}
+
+After the first serious pass, the repo should have:
+
+\begin{itemize}[leftmargin=*]
+  \item a deterministic policy that beats the current baseline across validation
+  seeds;
+  \item a tournament harness that can reproduce every kept result;
+  \item replay-derived feature tables and hard cases;
+  \item a \texttt{results.tsv} history showing which ideas worked and failed;
+  \item a \texttt{memory.md} file summarizing tactical lessons;
+  \item a final \texttt{main.py} or tarball that remains small enough for Kaggle
+  submission.
+\end{itemize}
+
+The policy will not be provably optimal, but the process will be pointed at the
+right thing: repeated, measurable improvement under a stable simulator, with
+replays converted into memory and regression pressure.
+
+\section{References}
+
+\begin{itemize}[leftmargin=*]
+  \item Jiayi Weng, ``Learning Beyond Gradients'':
+  \url{https://trinkle23897.github.io/learning-beyond-gradients/}
+  \item Andrej Karpathy, \texttt{autoresearch}:
+  \url{https://github.com/karpathy/autoresearch}
+  \item Orbit Wars project context: \texttt{context/README.md} and
+  \texttt{context/agents.md}
+  \item Local replay example: \texttt{replays/games/episode-76408998.json}
+\end{itemize}
+
+\end{document}

@@ -1,0 +1,7 @@
+# Temporary smoke set for league validation. Not part of the canonical
+# train / validation / blind splits. Safe to delete.
+1
+2
+3
+7
+42
