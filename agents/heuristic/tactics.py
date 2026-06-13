@@ -3,9 +3,9 @@
 import math
 
 try:
-    from .geometry import distance, fleet_speed, segment_hits_sun
+    from .geometry import distance, fleet_speed, lead_angle, segment_hits_sun
 except ImportError:  # Flat layout inside the Kaggle submission tarball.
-    from geometry import distance, fleet_speed, segment_hits_sun
+    from geometry import distance, fleet_speed, lead_angle, segment_hits_sun
 
 
 PRODUCTION_WEIGHT = 18.0
@@ -99,7 +99,7 @@ def expansion(state):
             continue
 
         target, ships = best
-        angle = math.atan2(target.y - source.y, target.x - source.x)
+        angle = lead_angle(source, target, ships, state.angular_velocity)
         moves.append([source.id, angle, ships])
         assigned.add(target.id)
 

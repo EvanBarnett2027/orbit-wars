@@ -8,3 +8,6 @@ htmlcov/
 artifacts/
 *.log
 *.tar.gz
+
+# presentation
+slides/

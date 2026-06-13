@@ -15,7 +15,10 @@ try:
     from . import features as F
     from . import network as N
     from .config import Config
-except ImportError:          # flat layout inside the Kaggle submission tarball
+except (ImportError, KeyError):  # flat layout inside the Kaggle submission tarball.
+    # Kaggle's loader execs main.py in a bare namespace with no __name__, so the
+    # relative import raises KeyError (not ImportError) -- catch both or the agent
+    # silently fails to load and sits idle. (Same fix as agents/heuristic/main.py.)
     import features as F
     import network as N
     from config import Config
