@@ -1,9 +1,0 @@
-# Training (local CPU works; on AWS install the CUDA wheel instead -- see AWS_SETUP.md):
-#   pip install -U "jax[cuda12]"
-jax>=0.4.30
-optax>=0.2.0
-numpy>=1.26
-
-# Map-bank generation (rl/maps.py) and real-engine evaluation (rl/evaluate.py).
-# Not needed at Kaggle runtime.
-kaggle-environments>=1.28.0

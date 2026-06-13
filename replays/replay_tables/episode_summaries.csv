@@ -1,4 +1,0 @@
-episode_id,replay_file,seed,total_steps,comets_observed,p0_name,p0_reward,p0_status,p0_final_ships,p0_final_planets,p0_final_production,p0_total_actions,p0_total_ships_launched,p0_first_action_step,p1_name,p1_reward,p1_status,p1_final_ships,p1_final_planets,p1_final_production,p1_total_actions,p1_total_ships_launched,p1_first_action_step
-76408998,episode-76408998.json,352943359,97,4,bowwowforeach,1,DONE,1767,21,85,115,5501,2,Vadasz,-1,DONE,0,0,0,73,2330,2
-76409730,episode-76409730.json,753426471,123,4,flg,-1,DONE,0,0,0,100,2317,4,bowwowforeach,1,DONE,977,16,44,102,3793,4
-76649386,episode-76649386.json,1795769925,105,4,SY7csc,-1,DONE,0,0,0,26,542,5,typeIIIfairy,1,DONE,2426,17,48,95,4529,3

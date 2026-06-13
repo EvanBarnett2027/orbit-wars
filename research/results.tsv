@@ -1,6 +1,0 @@
-commit	mean_reward	win_rate	score_diff	illegal_actions	timeouts	hard_regressions	status	description
-4a45d3a	0.5000	0.7500	5156.50	0	0	0	pending	smoke test
-4a45d3a	0.8000	0.9000	10671.90	0	0	0	pending	league smoke
-4a45d3a	0.8000	0.9000	10065.93	0	0	0	keep	score.py integration test #1
-4a45d3a	0.8000	0.9000	9392.13	0	0	0	discard	score.py integration test #2 (same code, expect discard)
-4a45d3a	0.8000	0.9000	10131.96	0	0	0	smoke	post-move league smoke
